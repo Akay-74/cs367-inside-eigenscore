@@ -1,0 +1,336 @@
+\documentclass[journal]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\newtheorem{proposition}{Proposition}
+\hyphenation{op-tical net-works semi-conduc-tor Eigen-Score}
+
+\begin{document}
+
+\title{Agreement Meets Confidence: A Training-Free Fusion That Outperforms EigenScore for Hallucination Detection}
+
+\author{Aayaan Ali Khan (202411001), Shlok Bhavsar (202411018), and Prapti Chotaliya (202411030)
+\thanks{This work was carried out under the guidance of Dr.~Venkata Phanikrishna.}
+\thanks{The authors are with the Indian Institute of Information Technology Vadodara -- International Campus Diu, India.}}
+
+\markboth{}{Khan \MakeLowercase{\textit{et al.}}: Agreement Meets Confidence}
+
+\maketitle
+
+\begin{abstract}
+Hallucinations are one of the most common issues in large language models: they are often mistaken facts that are presented with full confidence, and detecting them without a reference answer is challenging. EigenScore, based on the INSIDE framework, takes several answers to a question and measures how widely their hidden states spread. We first reproduce EigenScore on an 8 GB consumer GPU. We then demonstrate that the same samples can also be used to produce two other, partially independent types of evidence, namely the degree of agreement in the wording of the answers and the level of confidence that the model has in each token, and we propose a rank fusion of the three signals that requires no labels. With Llama-2-7B on 1,000 questions each from CoQA, TriviaQA and Natural Questions, and following a development and held-out protocol in which all methods were frozen prior to analysing the test data, the fusion significantly outperforms EigenScore by 2.7 points of AUROC on both held-out sets and by 4.5 points on the development set. It is the only method that is significantly better than EigenScore on all datasets, without any extra generation cost.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Hallucination detection, large language models, rank fusion, uncertainty estimation, internal states.
+\end{IEEEkeywords}
+
+\IEEEpeerreviewmaketitle
+
+%=====================================================================
+\section{Introduction}
+\IEEEPARstart{L}{arge} language models (LLMs) present wrong facts in the same natural style as correct facts, which makes it hard for a reader to tell the difference. A hallucination detector assigns each answer a score without having access to the correct answer. There are three types of evidence that existing detectors read:
+\begin{itemize}
+\item \textbf{Token confidence} of the generated words, such as perplexity or length-normalised entropy~\cite{malinin2021}.
+\item \textbf{Surface agreement} between multiple sampled answers, based on either their text~\cite{manakul2023} or their meaning~\cite{farquhar2024}.
+\item \textbf{Internal states} of the model~\cite{chen2024inside,sriramanan2024}.
+\end{itemize}
+
+INSIDE~\cite{chen2024inside} reads internal states. Its \emph{EigenScore} samples $K$ answers and scores the log-volume of their hidden-state embeddings. This is the only evidence it can see: when the model gives back the same incorrect answer $K$ times, the spread collapses and EigenScore trusts the answer, even if the model's token confidence is low.
+
+\textbf{Contributions.}
+\begin{enumerate}
+\item A working copy of INSIDE, whose public code did not run, on an 8~GB laptop GPU.
+\item \textbf{TRI}, a training-free rank fusion of internal, surface and token evidence based on the same set of samples, together with \textbf{CTC}, a tie-breaking approach whose gain has a closed form.
+\item A development/held-out evaluation in which all methods were placed in version control prior to the analysis of the held-out data. TRI is the only method that significantly beats EigenScore on all three datasets.
+\end{enumerate}
+
+%=====================================================================
+\section{Related Work}
+\textbf{Token-level uncertainty.} Perplexity and length-normalised entropy~\cite{malinin2021} score one answer on the basis of its token probabilities. They are inexpensive, but a model can be wrong while being fully confident.
+
+\textbf{Sampling consistency.} SelfCheckGPT~\cite{manakul2023} compares sampled answers on their text, whereas semantic entropy~\cite{farquhar2024} groups them into semantic clusters before calculating an entropy. Both rely on agreement between the samples, but do not take into account the model's token confidence or its internal states.
+
+\textbf{Internal states.} INSIDE~\cite{chen2024inside} calculates a log-determinant of the embeddings of the sampled answers. LLM-Check~\cite{sriramanan2024} uses a similar eigen-analysis on the hidden states and attention maps of a single response, and reports that its quality varies across layers. Probes trained on hidden states are accurate but require labelled data~\cite{zhang2025icr}.
+
+\textbf{Evaluation.} Janiak et al.~\cite{janiak2025} point out that detector AUROCs are over-optimistic when computed with ROUGE-based labels, and that simple baselines can be competitive. This motivates our comparison with strong text baselines and our held-out protocol.
+
+Our work differs in that it combines the three types of evidence, without training, from the samples that a sampling-based detector already draws.
+
+%=====================================================================
+\section{Existing Work: EigenScore}
+The model samples $K$ answers to a question. Let $\mathbf{z}_k\in\mathbb{R}^d$ be the hidden state of answer $k$'s last token at the middle layer, $Z=[\mathbf{z}_1,\dots,\mathbf{z}_K]$, and $J_d$ the feature-centring matrix. With $\Sigma = Z^\top J_d Z/(d-1)\in\mathbb{R}^{K\times K}$,
+\begin{equation}
+\mathrm{ES}=\frac{1}{K}\sum_{i=1}^{K}\log_{10}\lambda_i\!\left(\Sigma+\alpha I\right),\qquad \alpha=10^{-3}.
+\end{equation}
+For a Gaussian, $\tfrac12\log\det\Sigma$ is the differential entropy up to a constant, so EigenScore captures the semantic uncertainty of the answers~\cite{chen2024inside}.
+
+\textbf{Reproduction.} The public code contained twelve critical defects, including hard-coded paths, an obsolete generation API and a missing dataset loader, and it did not include the feature-clipping part of the paper. After repairing it, we reproduced the paper's method ranking on 250 CoQA questions using Llama-2-7B in 4-bit precision (Table~\ref{tab:repro}). As in the original paper, EigenScore was the best of the five detectors, although the numbers are slightly different due to quantisation and the smaller sample.
+
+\begin{table}[t]
+\centering
+\caption{Reproduction of INSIDE on 250 CoQA questions (Llama-2-7B, 4-bit, 8~GB GPU).}
+\label{tab:repro}
+\footnotesize
+\begin{tabular}{@{}lc@{}}
+\toprule
+Method & AUROC (\%) \\
+\midrule
+Energy & 54.7 \\
+Perplexity & 72.3 \\
+LN-Entropy & 77.5 \\
+Lexical Similarity & 80.5 \\
+\textbf{EigenScore}~\cite{chen2024inside} & \textbf{83.5} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Two blind spots.} The determinant view explains what EigenScore cannot see. First, if all $K$ answers are the same, their embeddings coincide, $\Sigma\approx 0$ and EigenScore is as low as it can be, whether the common answer is correct or incorrect. Second, EigenScore never reads the token probabilities of the generated words, even though the model calculates these values for free.
+
+%=====================================================================
+\section{Proposed Method}
+\subsection{Three signals from the same samples}
+For each question, we take $K=10$ samples and also decode a greedy answer. Three scores are calculated, each designed to increase with the likelihood of hallucination:
+\begin{itemize}
+\item \textbf{Internal} -- $s_{\mathrm{ES}}$: EigenScore at layer 16.
+\item \textbf{Surface} -- $s_{\mathrm{AG}}$: minus the mean pairwise ROUGE-L between the $K$ samples (text agreement).
+\item \textbf{Token} -- $s_{\mathrm{TC}}$: LN-Entropy, the mean over samples of the per-token negative log-likelihood.
+\end{itemize}
+None of them needs additional generations: the hidden states and log-probabilities are stored during sampling.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >={Stealth[length=4pt]},
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.6cm, inner sep=2pt}]
+\node[box, text width=1.35cm] (q) {Question\\$K{=}10$ samples};
+\node[box, right=0.45cm of q, text width=1.9cm, yshift=0.75cm] (a) {Internal: hidden-state spread $s_{\mathrm{ES}}$};
+\node[box, right=0.45cm of q, text width=1.9cm] (b) {Surface: text agreement $s_{\mathrm{AG}}$};
+\node[box, right=0.45cm of q, text width=1.9cm, yshift=-0.75cm] (c) {Token: confidence $s_{\mathrm{TC}}$};
+\node[box, right=0.45cm of b, text width=1.45cm, fill=black!6] (t) {\textbf{TRI}\\mean of ranks};
+\draw[->] (q.east) -- (a.west); \draw[->] (q.east) -- (b.west); \draw[->] (q.east) -- (c.west);
+\draw[->] (a.east) -- (t.west); \draw[->] (b.east) -- (t.west); \draw[->] (c.east) -- (t.west);
+\end{tikzpicture}
+\caption{TRI reads three kinds of evidence from the same $K$ samples and fuses their ranks. No extra generation and no training are needed.}
+\label{fig:method}
+\end{figure}
+
+\subsection{TRI: rank fusion}
+The three scores are on different scales. We therefore combine their ranks $r(\cdot)$ over the questions:
+\begin{equation}
+\mathrm{TRI}=\tfrac13\left[r(s_{\mathrm{ES}})+r(s_{\mathrm{AG}})+r(s_{\mathrm{TC}})\right].
+\end{equation}
+There are no fitted weights, so TRI does not require labels. All ranks are calculated with respect to a pool of questions. When deployed, a new answer is ranked against an unlabelled reference pool of previous questions, i.e.\ each $r(\cdot)$ is the empirical CDF of that signal on the pool, so no labels are needed at deployment either. Algorithm~\ref{alg:tri} summarises the procedure.
+
+\begin{algorithm}[t]
+\caption{TRI and CTC scoring}
+\label{alg:tri}
+\footnotesize
+\begin{algorithmic}[1]
+\Require questions $q_1,\dots,q_N$; model $f$; $K$
+\For{$n=1$ to $N$}
+  \State sample $a_{n,1},\dots,a_{n,K}\sim f(\cdot\mid q_n)$; keep layer-16 states $\mathbf{z}_{n,k}$ and token log-probs
+  \State $s_{\mathrm{ES}}[n]\gets$ EigenScore of $\{\mathbf{z}_{n,k}\}_k$ \Comment{Eq.~(1)}
+  \State $s_{\mathrm{AG}}[n]\gets -\frac{2}{K(K-1)}\sum_{k<l}\mathrm{ROUGE\text{-}L}(a_{n,k},a_{n,l})$
+  \State $s_{\mathrm{TC}}[n]\gets \frac1K\sum_k \big(-\frac{1}{|a_{n,k}|}\log p(a_{n,k}\mid q_n)\big)$
+\EndFor
+\State $\mathrm{TRI}\gets\frac13[r(s_{\mathrm{ES}})+r(s_{\mathrm{AG}})+r(s_{\mathrm{TC}})]$
+\State $\mathrm{CTC}\gets r_{\text{dense}}(s_{\mathrm{AG}})+\frac{1}{2N}\big(r(s_{\mathrm{TC}})-\tfrac12\big)$
+\State \Return TRI, CTC \Comment{higher = more likely hallucination}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{CTC: consistency, then confidence}
+On numerous questions, text agreement is exactly tied, mostly where all $K$ samples are the same. AUROC counts a tied correct/incorrect pair as one half: $\mathrm{AUROC}=P(s_1>s_0)+\tfrac12P(s_1=s_0)$. CTC orders the questions by $s_{\mathrm{AG}}$ and breaks exact ties by $s_{\mathrm{TC}}$. Every untied pair keeps its order, so the change in AUROC depends only on the number of tied pairs and on how well token confidence separates them:
+\begin{equation}
+\Delta\mathrm{AUROC}=(a-\tfrac12)\,P(\text{tied pair}),
+\end{equation}
+where $a$ is the AUROC of $s_{\mathrm{TC}}$ within the tied pairs.
+
+\begin{proposition}
+Let $\mathcal{P}$ be the set of (hallucinated, correct) pairs, $\mathcal{T}\subseteq\mathcal{P}$ the pairs tied under $s_{\mathrm{AG}}$, and $a$ the AUROC of $s_{\mathrm{TC}}$ restricted to $\mathcal{T}$. Then $\mathrm{AUROC}(\mathrm{CTC})-\mathrm{AUROC}(s_{\mathrm{AG}})=(a-\tfrac12)\,|\mathcal{T}|/|\mathcal{P}|$.
+\end{proposition}
+\begin{IEEEproof}
+Dense ranks of distinct values differ by at least 1, while the tie-break term lies in $(0,\tfrac12)$, so CTC preserves the order of every untied pair and those pairs contribute equally to both AUROCs. A tied pair contributes $\tfrac12$ under $s_{\mathrm{AG}}$ and $\mathbb{1}[s_{\mathrm{TC},i}>s_{\mathrm{TC},j}]+\tfrac12\mathbb{1}[s_{\mathrm{TC},i}=s_{\mathrm{TC},j}]$ under CTC. Averaging over $\mathcal{T}$ gives $a$ versus $\tfrac12$; weighting by $|\mathcal{T}|/|\mathcal{P}|$ gives the claim.
+\end{IEEEproof}
+
+CTC can therefore lose only if token confidence is worse than chance within the ties, and it gains the most when ties are frequent. CTC thus targets the self-consistent case that EigenScore misses: when all samples agree, token confidence is the only evidence that remains.
+
+%=====================================================================
+\section{Experimental Protocol}
+\begin{itemize}
+\item \textbf{Model.} Llama-2-7B in 4-bit NF4 on an RTX~4060 laptop GPU (8~GB), with $K=10$ samples per question at temperature 0.5, top-$p$ 0.99 and top-$k$ 5~\cite{chen2024inside}.
+\item \textbf{Data.} 1,000 random questions each from CoQA, with the story and previous turns in the prompt; TriviaQA, with no context; and NQ-Open.
+\item \textbf{Feature pass.} Hidden states are obtained in a second pass, in which the prompt is encoded once and its key--value cache is reused for each answer, with the cache cropped back to the prompt after every answer. Compared with a full forward pass, the maximum relative difference of the embeddings was $2\times10^{-3}$. All 33 hidden layers are stored as a memory-mapped float16 array, so they can be analysed without re-running the model, as detailed below.
+\item \textbf{Prompts.} For CoQA, the story is used together with the previous gold question--answer turns; for TriviaQA and NQ-Open, a fixed five-shot prompt is used. Generation is stopped at a newline, with at most 32 (CoQA) or 20 new tokens.
+\item \textbf{Labels.} An answer is a hallucination if its greedy answer has a ROUGE-L of at most 0.5 against every reference.
+\item \textbf{Development and held-out split.} All methods were developed using CoQA only. TRI and CTC were then committed to git together with their hypotheses, before any TriviaQA or NQ-Open result was computed.
+\item \textbf{Statistics.} AUROC for each method; paired bootstrap over questions (10,000 resamples); Holm correction over all held-out superiority tests. A claim is confirmed only if it holds on both held-out datasets.
+\end{itemize}
+
+%=====================================================================
+\section{Results}
+\begin{table}[t]
+\centering
+\caption{AUROC (\%) on 1{,}000 questions per dataset. CoQA was the development set; TriviaQA and NQ-Open were held out.}
+\label{tab:auroc}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & CoQA & TriviaQA & NQ-Open & Mean \\
+\midrule
+Perplexity & 74.6 & 79.8 & 74.8 & 76.4 \\
+LN-Entropy (token) & 77.8 & 80.6 & 76.0 & 78.1 \\
+EigenScore (internal)~\cite{chen2024inside} & 80.1 & 80.5 & 76.7 & 79.1 \\
+Text agreement (surface) & 85.3 & 82.5 & 76.6 & 81.5 \\
+\midrule
+\textbf{CTC} (ours) & \textbf{85.7} & \textbf{83.7} & 77.1 & 82.2 \\
+\textbf{TRI} (ours) & 84.6 & 83.2 & \textbf{79.5} & \textbf{82.4} \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+\footnotesize Model accuracy: CoQA 81.4\%, TriviaQA 69.9\%, NQ-Open 26.9\%.
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Held-out confirmation: $\Delta$AUROC (points) with 95\% bootstrap CI. All tests were fixed before the held-out data were analysed.}
+\label{tab:held}
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Comparison & TriviaQA & NQ-Open & Verdict \\
+\midrule
+TRI vs EigenScore & +2.7 [+1.7, +3.8] & +2.7 [+1.3, +4.2] & confirmed \\
+TRI vs text agreement & +0.7 [$-$0.4, +1.8] & +2.9 [+1.3, +4.5] & non-inferior \\
+CTC vs text agreement & +1.2 [+0.6, +1.8] & +0.5 [+0.2, +0.7] & confirmed \\
+CTC vs EigenScore & +3.2 [+1.7, +4.8] & +0.3 [$-$1.9, +2.6] & partial \\
+Text agreement vs ES & +2.1 [+0.6, +3.5] & $-$0.1 [$-$2.4, +2.2] & partial \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Main result.} Table~\ref{tab:auroc} shows that TRI has the highest mean AUROC, and Table~\ref{tab:held} shows that it outscores EigenScore by 2.7 points on both held-out datasets, significant after Holm correction. The gain on CoQA is 4.5 points (95\% CI $[+2.7,+6.2]$). However, no single signal is reliable everywhere: text agreement is the best signal on CoQA but no better than EigenScore on NQ-Open, where the model answers only 27\% of the questions correctly. There, no single signal exceeds 77 AUROC, whereas TRI reaches 79.5.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/roc_curves.png}
+\caption{ROC curves of TRI and its three input signals. The largest separation appears on NQ-Open at low false positive rates, i.e.\ in the region a deployed detector would operate in, where TRI flags noticeably more hallucinations than any single signal.}
+\label{fig:roc}
+\end{figure*}
+
+The complete ROC curves in Fig.~\ref{fig:roc} indicate that, on both held-out datasets, TRI lies on or above the best single signal over most of the range. On NQ-Open, its advantage is largest at false positive rates below 0.2.
+
+\textbf{Detection at a fixed false-alarm rate.} AUROC summarises the entire curve, whereas a deployed detector operates at a fixed, low false positive rate. Table~\ref{tab:tpr} reports the proportion of hallucinations flagged when only 5\% or 10\% of correct answers may be flagged by mistake. On NQ-Open at 5\%, TRI detects 39.7\% of hallucinations against 28.7\% for EigenScore, i.e.\ 11 more out of every 100. On TriviaQA, the gain at 5\% is 4.6 points.
+
+\begin{table}[t]
+\centering
+\caption{Share of hallucinations flagged (true positive rate, \%) at a fixed false positive rate of 5\% and 10\%.}
+\label{tab:tpr}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{CoQA} & \multicolumn{2}{c}{TriviaQA} & \multicolumn{2}{c}{NQ-Open} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(l){6-7}
+Method & 5\% & 10\% & 5\% & 10\% & 5\% & 10\% \\
+\midrule
+LN-Entropy & 19.9 & 32.3 & 32.2 & 45.8 & 18.7 & 37.1 \\
+EigenScore & 28.0 & 43.5 & 32.9 & 46.8 & 28.7 & 44.7 \\
+Text agreement & \textbf{34.9} & \textbf{55.9} & 34.2 & 49.2 & 31.9 & 43.9 \\
+\textbf{TRI} (ours) & 34.4 & 54.3 & \textbf{37.5} & \textbf{52.8} & \textbf{39.7} & \textbf{49.9} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{A self-consistent hallucination.} When asked ``Philopobia is the fear of what basic human emotion?'' (TriviaQA), the model answered ``Fear'' in all ten samples, whereas the correct answer is ``Love''. Because the ten embeddings almost coincide, EigenScore placed this answer at the 2nd percentile of hallucination scores, i.e.\ among the most trusted answers in the dataset. Token confidence placed it at the 81st percentile: the model wrote the same word each time, but with low probability. Likewise, for ``W.~G.~Grace \ldots\ also captained England \ldots\ in what other sport?'', all ten samples read ``Association football'' (correct: lawn bowls); EigenScore still trusts it (8th percentile), while token confidence flags it (78th percentile). In TriviaQA, 25 of the 301 hallucinations (8\%) are of this type, with ten identical samples; on NQ-Open there are 43. Spread-based scores cannot see such cases, and it is here that TRI and CTC rely on token confidence.
+
+\textbf{CTC.} CTC performs better than text agreement on both held-out datasets. Its gains match the closed form of Section~III-C: within tied pairs, token confidence reaches $a=0.73$, $0.70$ and $0.65$ on CoQA, TriviaQA and NQ-Open, on 1.9\%, 5.9\% and 3.1\% of all correct/incorrect pairs. On CoQA, EigenScore reaches only $a=0.59$ within the same ties, which confirms that internal spread contains little information once the answers agree.
+
+\textbf{Why fusion helps.} Rank fusion is effective only if the signals make errors on different questions. Table~\ref{tab:rho} shows that they are only partially correlated. Internal spread and text agreement overlap the most ($\rho$ up to 0.90), which is expected since both measure disagreement between the samples, whereas token confidence is the most independent signal.
+
+\begin{table}[t]
+\centering
+\caption{Spearman correlation between the three signals.}
+\label{tab:rho}
+\footnotesize
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Pair & CoQA & TriviaQA & NQ-Open \\
+\midrule
+Internal -- surface & 0.85 & 0.90 & 0.75 \\
+Internal -- token & 0.67 & 0.81 & 0.69 \\
+Surface -- token & 0.67 & 0.77 & 0.62 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Post-hoc ablation: AUROC of TRI minus AUROC of each two-signal fusion (points, 95\% bootstrap CI). Positive values mean the dropped signal helps.}
+\label{tab:ablation}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Dropped signal & CoQA & TriviaQA & NQ-Open \\
+\midrule
+Token & +0.4 [$-$0.7, +1.5] & +1.2 [+0.4, +2.2] & +1.2 [+0.2, +2.2] \\
+Surface & +2.5 [+1.6, +3.5] & +1.2 [+0.6, +1.8] & +1.1 [+0.2, +2.0] \\
+Internal & +0.0 [$-$0.9, +0.9] & $-$0.6 [$-$1.1, $-$0.0] & +0.6 [$-$0.3, +1.4] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The post-hoc ablation in Table~\ref{tab:ablation} agrees. Dropping the surface signal reduces AUROC on all datasets, and dropping token confidence reduces it on both held-out sets. Dropping the internal signal is neutral on CoQA, slightly helpful on TriviaQA and costs 0.6 points on NQ-Open, where the model is least accurate. The overall gain therefore comes from combining agreement-type evidence with token confidence, with only a small, dataset-dependent contribution from EigenScore, mainly on hard questions. Since this ablation was not pre-registered, the frozen three-signal TRI remains our main method.
+
+\textbf{Other pre-registered fusions.} Two further fusions were frozen together with TRI. HYB, the rank sum of a multi-layer EigenScore and token confidence, outperformed EigenScore by 1.5 points on both held-out sets, significantly only on TriviaQA. PMF, which weights the samples by their probability and measures the mass that agrees with the greedy answer, did well on TriviaQA (83.7) but did not improve on NQ-Open. Neither is reliable on all datasets, which is why we report TRI and CTC as our methods.
+
+\textbf{Layer choice.} Fig.~\ref{fig:layers} shows single-layer EigenScore at every depth. From layer 5 onwards the curve is almost flat, meaning that INSIDE's middle-layer choice is not fragile. Accordingly, averaging EigenScore over layers 8--24 changed AUROC by only $-0.1$ point on every dataset.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/per_layer_auroc.png}
+\caption{AUROC of single-layer EigenScore at every depth. From layer 5 onward, performance hardly depends on the layer.}
+\label{fig:layers}
+\end{figure}
+
+\textbf{What did not help.} Prior to the fusion, we also tried several variants of EigenScore on all three datasets:
+\begin{itemize}
+\item Multi-layer averaging: $-0.1$ point on every dataset.
+\item Normalising the embeddings: between $-0.6$ and $+0.9$ points, not significant.
+\item A cross-layer stability score based on representational similarity: $-1.8$ to $-4.3$ points.
+\end{itemize}
+These results are consistent with the fusion: the gains come from adding another type of evidence rather than from refining the internal-state evidence.
+
+%=====================================================================
+\section{Discussion and Limitations}
+\begin{itemize}
+\item \textbf{Labels.} Correctness is evaluated using ROUGE-L, which is simple, has relatively low precision and overestimates the AUROC of sampling-based detectors~\cite{janiak2025}. Paired differences, which share the same labels, are less affected, but an LLM-judge evaluation is still required.
+\item \textbf{Scope.} We evaluate one 7B model in 4-bit precision on 1,000 questions per dataset.
+\item \textbf{Cost.} Like EigenScore, TRI requires $K$ generations for each question. The fusion itself is free: ranking $N$ questions costs $O(N\log N)$, which is negligible next to generation.
+\item \textbf{Reference pool.} Ranks require a pool of questions. A small unlabelled pool from the same domain is enough, but a strong domain shift between the pool and the deployment questions would skew the ranks.
+\item \textbf{Open-weight models only.} The internal signal requires hidden states. Agreement plus confidence, which provides most of the gain, is also applicable to APIs that expose token log-probabilities.
+\end{itemize}
+
+%=====================================================================
+\section{Conclusion}
+By combining internal, surface and token evidence through a label-free rank fusion, computed from the samples that EigenScore already draws, we achieve a 2.7 to 4.5 point AUROC improvement over EigenScore on three question-answering datasets, without any additional generations. The gains held on two datasets that were kept out of development. TRI is the only method that significantly improves on EigenScore on every dataset. The key lesson is that confidence and agreement fail on different questions, so a detector should read both. Future work will cover a second model family and larger models, replace ROUGE labels with an LLM judge, and study learned but lightweight fusion weights.
+
+\begin{thebibliography}{10}
+\bibitem{chen2024inside} C.~Chen, K.~Liu, Z.~Chen, Y.~Gu, Y.~Wu, M.~Tao, Z.~Fu, and J.~Ye, ``INSIDE: LLMs' internal states retain the power of hallucination detection,'' in \emph{Proc. ICLR}, 2024.
+\bibitem{sriramanan2024} G.~Sriramanan, S.~Bharti, V.~S. Sadasivan, S.~Saha, P.~Kattakinda, and S.~Feizi, ``LLM-Check: Investigating detection of hallucinations in large language models,'' in \emph{Proc. NeurIPS}, 2024.
+\bibitem{farquhar2024} S.~Farquhar, J.~Kossen, L.~Kuhn, and Y.~Gal, ``Detecting hallucinations in large language models using semantic entropy,'' \emph{Nature}, vol.~630, pp.~625--630, 2024.
+\bibitem{manakul2023} P.~Manakul, A.~Liusie, and M.~J.~F. Gales, ``SelfCheckGPT: Zero-resource black-box hallucination detection for generative large language models,'' in \emph{Proc. EMNLP}, 2023.
+\bibitem{malinin2021} A.~Malinin and M.~Gales, ``Uncertainty estimation in autoregressive structured prediction,'' in \emph{Proc. ICLR}, 2021.
+\bibitem{zhang2025icr} Z.~Zhang \emph{et al.}, ``ICR Probe: Tracking hidden state dynamics for reliable hallucination detection in LLMs,'' in \emph{Proc. ACL}, 2025.
+\bibitem{janiak2025} D.~Janiak, J.~Binkowski, A.~Sawczyn, B.~Gabrys, R.~Shwartz-Ziv, and T.~Kajdanowicz, ``The illusion of progress: Re-evaluating hallucination detection in LLMs,'' arXiv:2508.08285, 2025.
+\end{thebibliography}
+
+\end{document}
